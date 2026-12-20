@@ -42,13 +42,18 @@ public static class VgnHistory {
 }
 '@
 Add-Type -TypeDefinition $src.Replace('__DLL__',"$env:SystemRoot\System32\winsqlite3.dll")
-$stats=@{ok=0;failed=0;hits=0}
+$stats=@{ok=0;failed=0;denied=0}
+$pending=New-Object 'System.Collections.Generic.List[object]'
 $all=New-Object 'System.Collections.Generic.List[object]'
-function Read-VgnProfile($path,$name,$fox){
+function Read-VgnProfile($path,$name,$fox,$retry=$false){
   try{
     $file=Get-Item -LiteralPath $path -Force
     if($file.Attributes -band [IO.FileAttributes]::ReparsePoint){return}
-    Write-Host "Проверка $name"
+    if(!$retry){
+      Write-Host "Проверка $name"
+      $test=[IO.File]::Open($file.FullName,'Open','Read','ReadWrite, Delete')
+      $test.Dispose()
+    }
     $times=[VgnHistory]::Read($file.FullName,$fox)
     foreach($t in $times){
       $epoch=if($fox){116444736000000000L}else{0L}
@@ -57,7 +62,18 @@ function Read-VgnProfile($path,$name,$fox){
     }
     $stats.ok++
   }catch [System.Management.Automation.ItemNotFoundException] {return}
-  catch{$stats.failed++;Write-Warning "$name | $($_.Exception.GetBaseException().Message)"}
+  catch{
+    $e=$_.Exception.GetBaseException()
+    $code=$e.HResult -band 65535
+    if($e -is [UnauthorizedAccessException]){
+      $stats.denied++
+      $stats.failed++
+      Write-Warning "$name | Windows $code | Нет доступа к файлу истории."
+    }elseif($e.Message -match '^SQLite (5|6) ' -or ($e -is [IO.IOException] -and $code -in 32,33)){
+      if(!$retry){Write-Warning "$name | База занята."}
+      $pending.Add([pscustomobject]@{path=$path;name=$name;fox=$fox})
+    }else{$stats.failed++;Write-Warning "$name | $($e.Message)"}
+  }
 }
 function Read-VgnRoot($base,$rel,$fox){
   try{
@@ -79,6 +95,17 @@ foreach($app in 'Thorium','Google\Chrome','Google\Chrome Beta','Google\Chrome Sx
 }
 foreach($app in 'Opera Stable','Opera GX Stable','Opera Developer','Opera Next'){Read-VgnRoot $env:APPDATA "Opera Software\$app" $false}
 foreach($app in 'Mozilla\Firefox','Waterfox','LibreWolf','Floorp','zen'){Read-VgnRoot $env:APPDATA "$app\Profiles" $true}
+if($pending.Count){
+  Write-Host 'Сохраните работу и выйдите из указанных браузеров через меню. Повторяю проверку до 30 секунд.'
+  for($i=0;$i -lt 10 -and $pending.Count;$i++){
+    Start-Sleep -Seconds 3
+    $batch=$pending.ToArray()
+    $pending.Clear()
+    foreach($item in $batch){Read-VgnProfile $item.path $item.name $item.fox $true}
+  }
+  foreach($item in $pending){Write-Warning "$($item.name) | База по-прежнему занята."; $stats.failed++}
+}
+if($stats.denied){Write-Warning 'Доступ ограничен. Не отключайте защиту. Проверьте hub.vgnlab.com в истории браузера (Ctrl+H).'}
 Write-Host "Прочитано баз: $($stats.ok) | Ошибок: $($stats.failed)"
 if($all.Count){
   Write-Host 'Последние записи истории (до 50), сначала новые'
