@@ -1,0 +1,91 @@
+@echo off
+setlocal DisableDelayedExpansion
+set "VGN_SCRIPT=%~f0"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "$s=[IO.File]::ReadAllText($env:VGN_SCRIPT); & ([scriptblock]::Create(($s -split '###HISTORY###\r?\n',2)[1]))"
+exit /b %errorlevel%
+###HISTORY###
+$ErrorActionPreference='Stop'
+Write-Host 'VGN | hub.vgnlab.com | История текущего пользователя, только чтение'
+Write-Host 'Используйте с согласия владельца. Даты указаны по местному времени.'
+if(!(Test-Path "$env:SystemRoot\System32\winsqlite3.dll")){Write-Warning 'Отсутствует системная библиотека WinSQLite3.';exit 1}
+$src=@'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Collections.Generic;
+public static class VgnHistory {
+ const string dll=@"__DLL__";
+ [DllImport(dll,CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_open_v2(byte[] path,out IntPtr db,int flags,IntPtr vfs);
+ [DllImport(dll,CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_close(IntPtr db);
+ [DllImport(dll,CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_prepare_v2(IntPtr db,byte[] sql,int size,out IntPtr stmt,IntPtr tail);
+ [DllImport(dll,CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_step(IntPtr stmt);
+ [DllImport(dll,CallingConvention=CallingConvention.Cdecl)] static extern long sqlite3_column_int64(IntPtr stmt,int col);
+ [DllImport(dll,CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_finalize(IntPtr stmt);
+ static void Check(int rc){
+   if(rc!=0) throw new Exception("SQLite "+rc+(rc==5||rc==6?" | База занята. Закройте браузер и повторите.":rc==14||rc==3||rc==8?" | Не удалось открыть базу для чтения.":" | Ошибка чтения истории."));
+ }
+ public static long[] Read(string path,bool firefox){
+   IntPtr db=IntPtr.Zero, st=IntPtr.Zero;
+   var times=new List<long>();
+   try {
+     Check(sqlite3_open_v2(Encoding.UTF8.GetBytes(path+"\0"),out db,1,IntPtr.Zero));
+     string query=firefox?"SELECT v.visit_date FROM moz_places u JOIN moz_historyvisits v ON v.place_id=u.id WHERE v.visit_date>0 AND v.visit_type NOT IN (4,7,8,9)":"SELECT v.visit_time FROM urls u JOIN visits v ON v.url=u.id WHERE v.visit_time>0 AND (v.transition & 255) NOT IN (3,4)";
+     query+=" AND (u.url LIKE 'https://hub.vgnlab.com%' OR u.url LIKE 'http://hub.vgnlab.com%') AND lower(substr(u.url,instr(u.url,'://')+3,14))='hub.vgnlab.com' AND substr(u.url,instr(u.url,'://')+17,1) IN ('','/','?','#') ORDER BY 1 DESC";
+     byte[] sql=Encoding.UTF8.GetBytes(query+"\0");
+     Check(sqlite3_prepare_v2(db,sql,-1,out st,IntPtr.Zero));
+     int rc;
+     while((rc=sqlite3_step(st))==100)times.Add(sqlite3_column_int64(st,0));
+     if(rc!=101)Check(rc);
+     return times.ToArray();
+   } finally {if(st!=IntPtr.Zero)sqlite3_finalize(st);if(db!=IntPtr.Zero)sqlite3_close(db);}
+ }
+}
+'@
+Add-Type -TypeDefinition $src.Replace('__DLL__',"$env:SystemRoot\System32\winsqlite3.dll")
+$stats=@{ok=0;failed=0;hits=0}
+$all=New-Object 'System.Collections.Generic.List[object]'
+function Read-VgnProfile($path,$name,$fox){
+  try{
+    $file=Get-Item -LiteralPath $path -Force
+    if($file.Attributes -band [IO.FileAttributes]::ReparsePoint){return}
+    Write-Host "Проверка $name"
+    $times=[VgnHistory]::Read($file.FullName,$fox)
+    foreach($t in $times){
+      $epoch=if($fox){116444736000000000L}else{0L}
+      $date=[DateTimeOffset]::FromFileTime($epoch+$t*10)
+      $all.Add([pscustomobject]@{Date=$date;Profile=$name})
+    }
+    $stats.ok++
+  }catch [System.Management.Automation.ItemNotFoundException] {return}
+  catch{$stats.failed++;Write-Warning "$name | $($_.Exception.GetBaseException().Message)"}
+}
+function Read-VgnRoot($base,$rel,$fox){
+  try{
+    $root=Join-Path $base $rel
+    $profiles=Get-ChildItem -LiteralPath $root -Directory -Force
+    if(!$fox){Read-VgnProfile "$root\History" $rel $false}
+    foreach($d in $profiles){
+      if($d.Attributes -band [IO.FileAttributes]::ReparsePoint){continue}
+      $leaf=if($fox){'places.sqlite'}else{'History'}
+      if([IO.File]::Exists("$($d.FullName)\$leaf") -or $fox -or $d.Name -match '^(Default|Profile \d+)$'){
+        Read-VgnProfile "$($d.FullName)\$leaf" "$rel\$($d.Name)" $fox
+      }
+    }
+  }catch [System.Management.Automation.ItemNotFoundException] {return}
+  catch{$stats.failed++;Write-Warning "$rel | $($_.Exception.Message)"}
+}
+foreach($app in 'Thorium','Google\Chrome','Google\Chrome Beta','Google\Chrome SxS','Google\Chrome Dev','Microsoft\Edge','Microsoft\Edge Beta','Microsoft\Edge Dev','BraveSoftware\Brave-Browser','Yandex\YandexBrowser','Vivaldi','Chromium','CentBrowser','AVAST Software\Browser','AVG\Browser'){
+  Read-VgnRoot $env:LOCALAPPDATA "$app\User Data" $false
+}
+foreach($app in 'Opera Stable','Opera GX Stable','Opera Developer','Opera Next'){Read-VgnRoot $env:APPDATA "Opera Software\$app" $false}
+foreach($app in 'Mozilla\Firefox','Waterfox','LibreWolf','Floorp','zen'){Read-VgnRoot $env:APPDATA "$app\Profiles" $true}
+Write-Host "Прочитано баз: $($stats.ok) | Ошибок: $($stats.failed)"
+if($all.Count){
+  Write-Host 'Последние записи истории (до 50), сначала новые'
+  $all | Sort-Object Date -Descending | Select-Object -First 50 | ForEach-Object {Write-Host ($_.Date.ToString('yyyy-MM-dd HH:mm:ss zzz')+' | '+$_.Profile)}
+}elseif(!$stats.ok){Write-Warning 'Историю прочитать не удалось.';exit 2}
+else{Write-Host 'В прочитанных базах записей VGN нет.'}
+Write-Host 'История может быть синхронизирована. Запись не доказывает использование макроса.'
+Write-Host 'Удалённые записи и приватные окна не восстанавливаются.'
+if($stats.failed){exit 2}
+exit 0
