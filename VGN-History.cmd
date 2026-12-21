@@ -44,6 +44,10 @@ public static class VgnHistory {
 '@
 Add-Type -TypeDefinition $src.Replace('__DLL__',"$env:SystemRoot\System32\winsqlite3.dll")
 $stats=@{ok=0;failed=0;denied=0}
+$report=[ordered]@{}
+function Set-Result($label,$status,$hubCount='-',$pageCount='-'){
+  $report[$label]=[pscustomobject]@{'Профиль'=$label;'Результат'=$status;'Драйвер'=$hubCount;'Страница'=$pageCount}
+}
 $pending=New-Object 'System.Collections.Generic.List[object]'
 $all=New-Object 'System.Collections.Generic.List[object]'
 function Read-VgnProfile($path,$name,$fox,$retry=$false){
@@ -57,7 +61,7 @@ function Read-VgnProfile($path,$name,$fox,$retry=$false){
     }
     $hub=[VgnHistory]::Read($file.FullName,$fox,$false)
     $page=[VgnHistory]::Read($file.FullName,$fox,$true)
-    Write-Host "Прочитан профиль $name | веб-драйвер: $($hub.Length) | страница VGN: $($page.Length) (до 50 каждого вида)"
+    Set-Result $name "Прочитано" $hub.Length $page.Length
     foreach($landing in $false,$true){
       if($landing){$times=$page;$site='vgnlab.com/pages/vgn-hub'}else{$times=$hub;$site='hub.vgnlab.com'}
       foreach($t in $times){
@@ -74,11 +78,11 @@ function Read-VgnProfile($path,$name,$fox,$retry=$false){
     if($e -is [UnauthorizedAccessException]){
       $stats.denied++
       $stats.failed++
-      Write-Warning "$name | Windows $code | Нет доступа к файлу истории."
+      Set-Result $name "Нет доступа (Win $code)"
     }elseif($e.Message -match '^SQLite (5|6) ' -or ($e -is [IO.IOException] -and $code -in 32,33)){
       if(!$retry){Write-Warning "$name | База занята."}
       $pending.Add([pscustomobject]@{path=$path;name=$name;fox=$fox})
-    }else{$stats.failed++;Write-Warning "$name | $($e.Message)"}
+    }else{$stats.failed++;Set-Result $name "Ошибка чтения";Write-Warning "$name | $($e.Message)"}
   }
 }
 function Read-VgnRoot($base,$rel,$fox){
@@ -109,10 +113,18 @@ if($pending.Count){
     $pending.Clear()
     foreach($item in $batch){Read-VgnProfile $item.path $item.name $item.fox $true}
   }
-  foreach($item in $pending){Write-Warning "$($item.name) | База по-прежнему занята."; $stats.failed++}
+  foreach($item in $pending){Set-Result $item.name "Занято";Write-Warning "$($item.name) | База по-прежнему занята."; $stats.failed++}
 }
-if($stats.denied){Write-Warning 'Доступ ограничен. Не отключайте защиту. Проверьте hub.vgnlab.com в истории браузера (Ctrl+H).'}
-Write-Host "Прочитано баз: $($stats.ok) | Ошибок: $($stats.failed)"
+if($report.Count){
+  Write-Host 'Результаты по профилям (до 50 записей каждого типа)'
+  $report.Values | Format-Table -AutoSize | Out-String -Width 160 | Write-Host
+}
+Write-Host "Прочитано баз: $($stats.ok) | Отказов в доступе: $($stats.denied) | Других ошибок: $($stats.failed-$stats.denied)"
+if($stats.failed){
+  Write-Warning 'Проверка неполная. Прочерк означает, что данные неизвестны.'
+  Write-Host 'С согласия владельца откройте нужный профиль, нажмите Ctrl+H и найдите hub.vgnlab.com.'
+  Write-Host 'Сверьте адрес записи. Для проверки страницы со ссылкой отдельно найдите vgnlab.com/pages/vgn-hub.'
+}
 if($all.Count){
   Write-Host 'Последние записи истории (до 50), сначала новые'
   foreach($site in 'hub.vgnlab.com','vgnlab.com/pages/vgn-hub'){
