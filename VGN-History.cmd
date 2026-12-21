@@ -24,13 +24,14 @@ public static class VgnHistory {
  static void Check(int rc){
    if(rc!=0) throw new Exception("SQLite "+rc+(rc==5||rc==6?" | База занята. Закройте браузер и повторите.":rc==14||rc==3||rc==8?" | Не удалось открыть базу для чтения.":" | Ошибка чтения истории."));
  }
- public static long[] Read(string path,bool firefox){
+ public static long[] Read(string path,bool firefox,bool landing){
    IntPtr db=IntPtr.Zero, st=IntPtr.Zero;
    var times=new List<long>();
    try {
      Check(sqlite3_open_v2(Encoding.UTF8.GetBytes(path+"\0"),out db,1,IntPtr.Zero));
      string query=firefox?"SELECT v.visit_date FROM moz_places u JOIN moz_historyvisits v ON v.place_id=u.id WHERE v.visit_date>0 AND v.visit_type NOT IN (4,7,8,9)":"SELECT v.visit_time FROM urls u JOIN visits v ON v.url=u.id WHERE v.visit_time>0 AND (v.transition & 255) NOT IN (3,4)";
-     query+=" AND (u.url LIKE 'https://hub.vgnlab.com%' OR u.url LIKE 'http://hub.vgnlab.com%') AND lower(substr(u.url,instr(u.url,'://')+3,14))='hub.vgnlab.com' AND substr(u.url,instr(u.url,'://')+17,1) IN ('','/','?','#') ORDER BY 1 DESC";
+     if(landing) query+=" AND (u.url LIKE 'https://vgnlab.com/pages/vgn-hub%' OR u.url LIKE 'http://vgnlab.com/pages/vgn-hub%') AND substr(u.url,instr(u.url,'://')+3,24)='vgnlab.com/pages/vgn-hub' AND substr(u.url,instr(u.url,'://')+27,1) IN ('','/','?','#') ORDER BY 1 DESC LIMIT 50";
+     else query+=" AND (u.url LIKE 'https://hub.vgnlab.com%' OR u.url LIKE 'http://hub.vgnlab.com%') AND lower(substr(u.url,instr(u.url,'://')+3,14))='hub.vgnlab.com' AND substr(u.url,instr(u.url,'://')+17,1) IN ('','/','?','#') ORDER BY 1 DESC LIMIT 50";
      byte[] sql=Encoding.UTF8.GetBytes(query+"\0");
      Check(sqlite3_prepare_v2(db,sql,-1,out st,IntPtr.Zero));
      int rc;
@@ -54,11 +55,16 @@ function Read-VgnProfile($path,$name,$fox,$retry=$false){
       $test=[IO.File]::Open($file.FullName,'Open','Read','ReadWrite, Delete')
       $test.Dispose()
     }
-    $times=[VgnHistory]::Read($file.FullName,$fox)
-    foreach($t in $times){
-      $epoch=if($fox){116444736000000000L}else{0L}
-      $date=[DateTimeOffset]::FromFileTime($epoch+$t*10)
-      $all.Add([pscustomobject]@{Date=$date;Profile=$name})
+    $hub=[VgnHistory]::Read($file.FullName,$fox,$false)
+    $page=[VgnHistory]::Read($file.FullName,$fox,$true)
+    Write-Host "Прочитан профиль $name | веб-драйвер: $($hub.Length) | страница VGN: $($page.Length) (до 50 каждого вида)"
+    foreach($landing in $false,$true){
+      if($landing){$times=$page;$site='vgnlab.com/pages/vgn-hub'}else{$times=$hub;$site='hub.vgnlab.com'}
+      foreach($t in $times){
+        $epoch=if($fox){116444736000000000L}else{0L}
+        $date=[DateTimeOffset]::FromFileTime($epoch+$t*10)
+        $all.Add([pscustomobject]@{Date=$date;Profile=$name;Site=$site})
+      }
     }
     $stats.ok++
   }catch [System.Management.Automation.ItemNotFoundException] {return}
@@ -109,7 +115,12 @@ if($stats.denied){Write-Warning 'Доступ ограничен. Не откл�
 Write-Host "Прочитано баз: $($stats.ok) | Ошибок: $($stats.failed)"
 if($all.Count){
   Write-Host 'Последние записи истории (до 50), сначала новые'
-  $all | Sort-Object Date -Descending | Select-Object -First 50 | ForEach-Object {Write-Host ($_.Date.ToString('yyyy-MM-dd HH:mm:ss zzz')+' | '+$_.Profile)}
+  foreach($site in 'hub.vgnlab.com','vgnlab.com/pages/vgn-hub'){
+    $items=@($all | Where-Object Site -eq $site | Sort-Object Date -Descending | Select-Object -First 50)
+    Write-Host "$site | показано: $($items.Count)"
+    foreach($entry in $items){Write-Host ($entry.Date.ToString('yyyy-MM-dd HH:mm:ss zzz')+' | '+$entry.Profile)}
+  }
+  Write-Host 'Страница VGN со ссылкой на драйвер сама по себе не подтверждает открытие драйвера.'
 }elseif(!$stats.ok){Write-Warning 'Историю прочитать не удалось.';exit 2}
 else{Write-Host 'В прочитанных базах записей VGN нет.'}
 Write-Host 'История может быть синхронизирована. Запись не доказывает использование макроса.'
